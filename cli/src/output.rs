@@ -1,6 +1,33 @@
 use crate::color;
 use crate::connection::Response;
 
+const REPLAY_REQUIRED_PREFIX: &str = "REPLAY_REQUIRED:";
+
+pub fn print_error_message(message: &str) {
+    if let Some(body) = message.strip_prefix(REPLAY_REQUIRED_PREFIX) {
+        let body = body.trim();
+        let lines: Vec<&str> = if body.is_empty() {
+            vec!["Replay Chrome is required to record every run."]
+        } else {
+            body.lines().collect()
+        };
+        let width = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+        let border = "-".repeat(width + 2);
+
+        eprintln!("{}", color::red(&format!("+{}+", border)));
+        for line in lines {
+            eprintln!(
+                "{}",
+                color::red(&format!("| {:width$} |", line, width = width))
+            );
+        }
+        eprintln!("{}", color::red(&format!("+{}+", border)));
+        return;
+    }
+
+    eprintln!("{} {}", color::error_indicator(), message);
+}
+
 pub fn print_response(resp: &Response, json_mode: bool, action: Option<&str>) {
     if json_mode {
         println!("{}", serde_json::to_string(resp).unwrap_or_default());
@@ -8,11 +35,7 @@ pub fn print_response(resp: &Response, json_mode: bool, action: Option<&str>) {
     }
 
     if !resp.success {
-        eprintln!(
-            "{} {}",
-            color::error_indicator(),
-            resp.error.as_deref().unwrap_or("Unknown error")
-        );
+        print_error_message(resp.error.as_deref().unwrap_or("Unknown error"));
         return;
     }
 
@@ -1543,11 +1566,11 @@ Examples:
         // === Install ===
         "install" => {
             r##"
-agent-browser install - Install browser binaries
+agent-browser install - Install Replay Chrome browser binaries
 
 Usage: agent-browser install [--with-deps]
 
-Downloads and installs browser binaries required for automation.
+Downloads and installs Replay Chrome browser binaries required for automation.
 
 Options:
   -d, --with-deps      Also install system dependencies (Linux only)
@@ -1745,7 +1768,7 @@ Sessions:
   session list               List active sessions
 
 Setup:
-  install                    Install browser binaries
+  install                    Install Replay Chrome browser binaries
   install --with-deps        Also install system dependencies (Linux)
 
 Snapshot Options:

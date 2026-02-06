@@ -8,7 +8,10 @@ mod output;
 use serde_json::json;
 use std::env;
 use std::fs;
-use std::process::exit;
+use std::io::ErrorKind;
+use std::process::{exit, Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
 
 #[cfg(unix)]
 use libc;
@@ -22,7 +25,7 @@ use commands::{gen_id, parse_command, ParseError};
 use connection::{ensure_daemon, get_socket_dir, send_command};
 use flags::{clean_args, parse_flags};
 use install::run_install;
-use output::{print_command_help, print_help, print_response, print_version};
+use output::{print_command_help, print_error_message, print_help, print_response, print_version};
 
 fn parse_proxy(proxy_str: &str) -> serde_json::Value {
     let Some(protocol_end) = proxy_str.find("://") else {
@@ -126,6 +129,259 @@ fn run_session(args: &[String], session: &str, json_mode: bool) {
     }
 }
 
+fn emit_error(json_mode: bool, msg: &str) {
+    if json_mode {
+        println!(r#"{{"success":false,"error":"{}"}}"#, msg);
+    } else {
+        print_error_message(msg);
+    }
+}
+
+fn run_replay_upload_command(
+    program: &str,
+    args: &[&str],
+    json_mode: bool,
+) -> Result<(), std::io::Error> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+
+    if json_mode {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::Other,
+            format!("{} exited with status {}", program, status),
+        ))
+    }
+}
+
+fn run_replay_output_command(program: &str, args: &[&str]) -> Result<String, std::io::Error> {
+    let output = Command::new(program).args(args).output()?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::Other,
+            format!("{} exited with status {}", program, output.status),
+        ))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayUploadTarget {
+    Ready(String),
+    AlreadyUploaded(String),
+    NotFinished(String),
+}
+
+fn is_recording_finished(value: &serde_json::Value) -> bool {
+    if let Some(recording_status) = value.get("recordingStatus").and_then(|v| v.as_str()) {
+        return recording_status == "finished";
+    }
+    true
+}
+
+fn is_upload_complete_or_in_progress(value: &serde_json::Value) -> bool {
+    if let Some(upload_status) = value.get("uploadStatus").and_then(|v| v.as_str()) {
+        let status = upload_status.to_ascii_lowercase();
+        if status == "uploaded" || status == "uploading" {
+            return true;
+        }
+    }
+
+    if let Some(uploaded) = value.get("uploaded").and_then(|v| v.as_bool()) {
+        if uploaded {
+            return true;
+        }
+    }
+
+    if let Some(status) = value.get("status").and_then(|v| v.as_str()) {
+        let status = status.to_ascii_lowercase();
+        if status.contains("upload") {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn extract_json_payload(output: &str) -> Result<&str, String> {
+    let start = output
+        .find(|c| c == '[' || c == '{')
+        .ok_or_else(|| "No JSON output found".to_string())?;
+    let candidate = &output[start..];
+
+    if candidate.starts_with('[') {
+        let end = candidate
+            .rfind(']')
+            .ok_or_else(|| "Incomplete JSON array output".to_string())?;
+        return Ok(&candidate[..=end]);
+    }
+
+    let end = candidate
+        .rfind('}')
+        .ok_or_else(|| "Incomplete JSON object output".to_string())?;
+    Ok(&candidate[..=end])
+}
+
+fn select_most_recent_recording_from_items(
+    items: &[serde_json::Value],
+) -> Option<ReplayUploadTarget> {
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut ordered: Vec<(String, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                item.get("date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                index,
+            )
+        })
+        .collect();
+    ordered.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, index) in ordered.iter() {
+        let item = &items[*index];
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+
+        if !is_recording_finished(item) {
+            return Some(ReplayUploadTarget::NotFinished(id.to_string()));
+        }
+
+        if is_upload_complete_or_in_progress(item) {
+            return Some(ReplayUploadTarget::AlreadyUploaded(id.to_string()));
+        }
+
+        return Some(ReplayUploadTarget::Ready(id.to_string()));
+    }
+
+    None
+}
+
+fn select_most_recent_recording() -> Result<Option<ReplayUploadTarget>, String> {
+    let output = match run_replay_output_command("replayio", &["list", "--json"]) {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            run_replay_output_command("npx", &["-y", "replayio", "list", "--json"])
+                .map_err(|e| e.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let payload =
+        extract_json_payload(trimmed).map_err(|e| format!("Failed to parse replay list JSON: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| format!("Failed to parse replay list JSON: {e}"))?;
+    let Some(items) = value.as_array() else {
+        return Err("Unexpected replay list JSON output".to_string());
+    };
+
+    Ok(select_most_recent_recording_from_items(items))
+}
+
+fn auto_upload_replay(json_mode: bool) {
+    let mut target_id: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut pending_id: Option<String> = None;
+    let mut already_uploaded_id: Option<String> = None;
+
+    for attempt in 0..6 {
+        match select_most_recent_recording() {
+            Ok(Some(ReplayUploadTarget::Ready(id))) => {
+                target_id = Some(id);
+                break;
+            }
+            Ok(Some(ReplayUploadTarget::AlreadyUploaded(id))) => {
+                already_uploaded_id = Some(id);
+            }
+            Ok(Some(ReplayUploadTarget::NotFinished(id))) => {
+                pending_id = Some(id);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+
+        if attempt < 5 {
+            sleep(Duration::from_secs(1));
+        }
+    }
+
+    if target_id.is_none() {
+        if let Some(err) = last_error {
+            emit_error(json_mode, &format!("Replay upload failed: {err}"));
+            exit(1);
+        }
+        if let Some(id) = pending_id {
+            emit_error(
+                json_mode,
+                &format!("Replay upload failed: most recent recording not finished yet ({})", id),
+            );
+            exit(1);
+        }
+        if let Some(id) = already_uploaded_id {
+            emit_error(
+                json_mode,
+                &format!(
+                    "Replay upload failed: most recent recording already uploaded or uploading ({})",
+                    id
+                ),
+            );
+            exit(1);
+        }
+        emit_error(json_mode, "Replay upload failed: no recordings found");
+        exit(1);
+    }
+
+    let mut args: Vec<String> = Vec::with_capacity(2);
+    args.push("upload".to_string());
+    args.push(target_id.unwrap());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match run_replay_upload_command("replayio", &arg_refs, json_mode) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut fallback_args: Vec<String> = Vec::with_capacity(arg_refs.len() + 2);
+            fallback_args.push("-y".to_string());
+            fallback_args.push("replayio".to_string());
+            fallback_args.extend(args);
+            let fallback_refs: Vec<&str> = fallback_args.iter().map(String::as_str).collect();
+            let fallback = run_replay_upload_command("npx", &fallback_refs, json_mode);
+            if fallback.is_err() && !json_mode {
+                print_error_message(
+                    "Replay upload failed. Ensure replayio is installed or run: npx replayio upload",
+                );
+            }
+        }
+        Err(_) => {
+            if !json_mode {
+                print_error_message("Replay upload failed. Run: replayio upload");
+            }
+        }
+    }
+}
+
 fn main() {
     // Ignore SIGPIPE to prevent panic when piping to head/tail
     #[cfg(unix)]
@@ -212,11 +468,7 @@ fn main() {
     ) {
         Ok(result) => result,
         Err(e) => {
-            if flags.json {
-                println!(r#"{{"success":false,"error":"{}"}}"#, e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            emit_error(flags.json, &e);
             exit(1);
         }
     };
@@ -259,21 +511,13 @@ fn main() {
     // Validate mutually exclusive options
     if flags.cdp.is_some() && flags.provider.is_some() {
         let msg = "Cannot use --cdp and -p/--provider together";
-        if flags.json {
-            println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-        } else {
-            eprintln!("\x1b[31m✗\x1b[0m {}", msg);
-        }
+        emit_error(flags.json, msg);
         exit(1);
     }
 
     if flags.provider.is_some() && !flags.extensions.is_empty() {
         let msg = "Cannot use --extension with -p/--provider (extensions require local browser)";
-        if flags.json {
-            println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-        } else {
-            eprintln!("\x1b[31m✗\x1b[0m {}", msg);
-        }
+        emit_error(flags.json, msg);
         exit(1);
     }
 
@@ -296,11 +540,7 @@ fn main() {
             let cdp_port: u16 = match cdp_value.parse::<u32>() {
                 Ok(p) if p == 0 => {
                     let msg = "Invalid CDP port: port must be greater than 0".to_string();
-                    if flags.json {
-                        println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-                    } else {
-                        eprintln!("{} {}", color::error_indicator(), msg);
-                    }
+                    emit_error(flags.json, &msg);
                     exit(1);
                 }
                 Ok(p) if p > 65535 => {
@@ -308,11 +548,7 @@ fn main() {
                         "Invalid CDP port: {} is out of range (valid range: 1-65535)",
                         p
                     );
-                    if flags.json {
-                        println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-                    } else {
-                        eprintln!("{} {}", color::error_indicator(), msg);
-                    }
+                    emit_error(flags.json, &msg);
                     exit(1);
                 }
                 Ok(p) => p as u16,
@@ -321,11 +557,7 @@ fn main() {
                         "Invalid CDP value: '{}' is not a valid port number or URL",
                         cdp_value
                     );
-                    if flags.json {
-                        println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-                    } else {
-                        eprintln!("{} {}", color::error_indicator(), msg);
-                    }
+                    emit_error(flags.json, &msg);
                     exit(1);
                 }
             };
@@ -350,11 +582,7 @@ fn main() {
         };
 
         if let Some(msg) = err {
-            if flags.json {
-                println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), msg);
-            }
+            emit_error(flags.json, &msg);
             exit(1);
         }
     }
@@ -377,11 +605,7 @@ fn main() {
         };
 
         if let Some(msg) = err {
-            if flags.json {
-                println!(r#"{{"success":false,"error":"{}"}}"#, msg);
-            } else {
-                eprintln!("\x1b[31m✗\x1b[0m {}", msg);
-            }
+            emit_error(flags.json, &msg);
             exit(1);
         }
     }
@@ -451,23 +675,11 @@ fn main() {
                 let error_msg = resp
                     .error
                     .unwrap_or_else(|| "Browser launch failed".to_string());
-                if flags.json {
-                    println!(r#"{{"success":false,"error":"{}"}}"#, error_msg);
-                } else {
-                    eprintln!("{} {}", color::error_indicator(), error_msg);
-                }
+                emit_error(flags.json, &error_msg);
                 exit(1);
             }
             Err(e) => {
-                if flags.json {
-                    println!(r#"{{"success":false,"error":"{}"}}"#, e);
-                } else {
-                    eprintln!(
-                        "{} Could not configure browser: {}",
-                        color::error_indicator(),
-                        e
-                    );
-                }
+                emit_error(flags.json, &format!("Could not configure browser: {}", e));
                 exit(1);
             }
             Ok(_) => {
@@ -482,16 +694,15 @@ fn main() {
             // Extract action for context-specific output handling
             let action = cmd.get("action").and_then(|v| v.as_str());
             print_response(&resp, flags.json, action);
+            if success && matches!(action, Some("close")) {
+                auto_upload_replay(flags.json);
+            }
             if !success {
                 exit(1);
             }
         }
         Err(e) => {
-            if flags.json {
-                println!(r#"{{"success":false,"error":"{}"}}"#, e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            emit_error(flags.json, &e);
             exit(1);
         }
     }
