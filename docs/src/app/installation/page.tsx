@@ -8,7 +8,7 @@ export default function Installation() {
 
         <h2>npm (recommended)</h2>
         <CodeBlock code={`npm install -g agent-browser
-agent-browser install  # Download Chromium`} />
+agent-browser install  # Download Replay Chrome`} />
 
         <h2>From source</h2>
         <CodeBlock code={`git clone https://github.com/vercel-labs/agent-browser
@@ -24,9 +24,17 @@ pnpm link --global`} />
         <CodeBlock code={`agent-browser install --with-deps
 # or manually: npx playwright install-deps chromium`} />
 
+        <h2>Replay recording (default)</h2>
+        <p>
+          agent-browser uses Replay Chrome (Chromium-based) and records every run.
+          Replay Chrome supports macOS (arm64/x64) and Linux (x64). Windows is not supported yet.
+          On <code>agent-browser close</code>, replays are auto-uploaded if <code>replayio</code> is
+          installed and you are authenticated (for CI, set <code>REPLAY_API_KEY</code>).
+        </p>
+
         <h2>Custom browser</h2>
         <p>
-          Use a custom browser executable instead of bundled Chromium:
+          Use a custom browser executable instead of bundled Replay Chrome:
         </p>
         <ul>
           <li><strong>Serverless</strong> - Use <code>@sparticuz/chromium</code> (~50MB vs ~684MB)</li>

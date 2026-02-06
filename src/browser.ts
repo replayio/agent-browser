@@ -14,6 +14,7 @@ import {
   type CDPSession,
   type Video,
 } from 'playwright-core';
+import * as replayPlaywright from '@replayio/playwright';
 import path from 'node:path';
 import os from 'node:os';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
@@ -61,6 +62,87 @@ interface ConsoleMessage {
 interface PageError {
   message: string;
   timestamp: number;
+}
+
+const REPLAY_REQUIRED_PREFIX = 'REPLAY_REQUIRED:';
+
+function replayRequiredError(message: string): Error {
+  return new Error(`${REPLAY_REQUIRED_PREFIX}\n${message}`);
+}
+
+function requireReplayExecutablePath(
+  browserType: LaunchCommand['browser'] | undefined,
+  explicitPath?: string
+): string {
+  if (browserType && browserType !== 'chromium') {
+    throw replayRequiredError(
+      `Replay Chrome is required to record every run.\n\n` +
+        `Unsupported browser type: ${browserType}.\n` +
+        `Use Chromium (Replay Chrome) or remove the --browser option.`
+    );
+  }
+
+  const getExecutablePath = (
+    replayPlaywright as unknown as {
+      getExecutablePath?: (...args: unknown[]) => string | undefined;
+    }
+  ).getExecutablePath;
+
+  if (!getExecutablePath) {
+    throw replayRequiredError(
+      `Replay Chrome is required to record every run.\n\n` +
+        `Could not resolve Replay Chrome runtime.\n` +
+        `Run: agent-browser install`
+    );
+  }
+
+  const resolved = getExecutablePath('chromium');
+  if (!resolved || !existsSync(resolved)) {
+    throw replayRequiredError(
+      `Replay Chrome is required to record every run.\n\n` +
+        `Replay Chrome is not installed or not supported on this platform.\n` +
+        `Run: agent-browser install\n` +
+        `Supported: macOS (arm64/x64), Linux (x64).`
+    );
+  }
+
+  if (explicitPath) {
+    const normalizedExplicit = path.resolve(explicitPath);
+    const normalizedResolved = path.resolve(resolved);
+    if (normalizedExplicit !== normalizedResolved) {
+      throw replayRequiredError(
+        `Replay Chrome is required to record every run.\n\n` +
+          `Custom executable path does not match Replay Chrome.\n` +
+          `Resolved Replay Chrome: ${resolved}`
+      );
+    }
+    return normalizedExplicit;
+  }
+
+  return resolved;
+}
+
+function getReplayLaunchEnv(): Record<string, string> {
+  const devices = (replayPlaywright as unknown as { devices?: Record<string, any> }).devices;
+  const replayDevice = devices?.['Replay Chromium'];
+  const env = replayDevice?.launchOptions?.env;
+
+  if (env && typeof env === 'object') {
+    return Object.fromEntries(
+      Object.entries(env).flatMap(([key, value]) =>
+        value === undefined || value === null ? [] : [[key, String(value)]]
+      )
+    );
+  }
+
+  return {
+    ...process.env,
+    RECORD_ALL_CONTENT: '1',
+    RECORD_REPLAY_VERBOSE: '1',
+    ...(process.env.RECORD_REPLAY_ENABLE_ASSERTS
+      ? { RECORD_REPLAY_ENABLE_ASSERTS: process.env.RECORD_REPLAY_ENABLE_ASSERTS }
+      : {}),
+  } as Record<string, string>;
 }
 
 /**
@@ -1070,6 +1152,8 @@ export class BrowserManager {
     }
 
     const browserType = options.browser ?? 'chromium';
+    const executablePath = requireReplayExecutablePath(browserType, options.executablePath);
+    const replayLaunchEnv = getReplayLaunchEnv();
     if (hasExtensions && browserType !== 'chromium') {
       throw new Error('Extensions are only supported in Chromium');
     }
@@ -1090,11 +1174,12 @@ export class BrowserManager {
         path.join(os.tmpdir(), `agent-browser-ext-${session}`),
         {
           headless: false,
-          executablePath: options.executablePath,
+          executablePath,
           args: allArgs,
           viewport,
           extraHTTPHeaders: options.headers,
           userAgent: options.userAgent,
+          env: replayLaunchEnv,
           ...(options.proxy && { proxy: options.proxy }),
           ignoreHTTPSErrors: options.ignoreHTTPSErrors ?? false,
         }
@@ -1106,11 +1191,12 @@ export class BrowserManager {
       const profilePath = options.profile!.replace(/^~\//, os.homedir() + '/');
       context = await launcher.launchPersistentContext(profilePath, {
         headless: options.headless ?? true,
-        executablePath: options.executablePath,
+        executablePath,
         args: options.args,
         viewport,
         extraHTTPHeaders: options.headers,
         userAgent: options.userAgent,
+        env: replayLaunchEnv,
         ...(options.proxy && { proxy: options.proxy }),
         ignoreHTTPSErrors: options.ignoreHTTPSErrors ?? false,
       });
@@ -1119,8 +1205,9 @@ export class BrowserManager {
       // Regular ephemeral browser
       this.browser = await launcher.launch({
         headless: options.headless ?? true,
-        executablePath: options.executablePath,
+        executablePath,
         args: options.args,
+        env: replayLaunchEnv,
       });
       this.cdpEndpoint = null;
       context = await this.browser.newContext({

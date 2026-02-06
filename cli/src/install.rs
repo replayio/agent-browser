@@ -141,25 +141,25 @@ pub fn run_install(with_deps: bool) {
         }
     }
 
-    println!("{}", color::cyan("Installing Chromium browser..."));
+    println!("{}", color::cyan("Installing Replay Chrome browser..."));
 
     // On Windows, we need to use cmd.exe to run npx because npx is actually npx.cmd
     // and Command::new() doesn't resolve .cmd files the way the shell does.
     // Pass the entire command as a single string to /c to handle paths with spaces.
     #[cfg(windows)]
     let status = Command::new("cmd")
-        .args(["/c", "npx playwright install chromium"])
+        .args(["/c", "npx replayio install"])
         .status();
 
     #[cfg(not(windows))]
     let status = Command::new("npx")
-        .args(["playwright", "install", "chromium"])
+        .args(["replayio", "install"])
         .status();
 
     match status {
         Ok(s) if s.success() => {
             println!(
-                "{} Chromium installed successfully",
+                "{} Replay Chrome installed successfully",
                 color::success_indicator()
             );
             if is_linux && !with_deps {
@@ -172,7 +172,7 @@ pub fn run_install(with_deps: bool) {
             }
         }
         Ok(_) => {
-            eprintln!("{} Failed to install browser", color::error_indicator());
+            eprintln!("{} Failed to install Replay Chrome", color::error_indicator());
             if is_linux {
                 println!(
                     "{} Try installing system dependencies first:",

@@ -8,7 +8,7 @@ Headless browser automation CLI for AI agents. Fast Rust CLI with Node.js fallba
 
 ```bash
 npm install -g agent-browser
-agent-browser install  # Download Chromium
+agent-browser install  # Download Replay Chrome
 ```
 
 ### From Source
@@ -31,6 +31,12 @@ On Linux, install system dependencies:
 agent-browser install --with-deps
 # or manually: npx playwright install-deps chromium
 ```
+
+### Replay Recording (Default)
+
+agent-browser uses Replay Chrome (Chromium-based) and records every run. Replay Chrome supports macOS (arm64/x64) and Linux (x64). Windows is not supported yet.
+
+To auto-upload replays on `agent-browser close`, ensure `replayio` is installed and you are authenticated (for CI, set `REPLAY_API_KEY`).
 
 ## Quick Start
 
@@ -238,7 +244,7 @@ agent-browser reload                  # Reload page
 ### Setup
 
 ```bash
-agent-browser install                 # Download Chromium browser
+agent-browser install                 # Download Replay Chrome browser
 agent-browser install --with-deps     # Also install system deps (Linux)
 ```
 
@@ -461,7 +467,7 @@ agent-browser set headers '{"X-Custom-Header": "value"}'
 
 ## Custom Browser Executable
 
-Use a custom browser executable instead of the bundled Chromium. This is useful for:
+Use a custom browser executable instead of the bundled Replay Chrome. This is useful for:
 - **Serverless deployment**: Use lightweight Chromium builds like `@sparticuz/chromium` (~50MB vs ~684MB)
 - **System browsers**: Use an existing Chrome/Chromium installation
 - **Custom builds**: Use modified browser builds
@@ -639,7 +645,7 @@ agent-browser uses a client-daemon architecture:
 
 The daemon starts automatically on first command and persists between commands for fast subsequent operations.
 
-**Browser Engine:** Uses Chromium by default. The daemon also supports Firefox and WebKit via the Playwright protocol.
+**Browser Engine:** Uses Replay Chrome (Chromium-based) by default. The daemon also supports Firefox and WebKit via the Playwright protocol.
 
 ## Platforms
 
